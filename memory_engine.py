@@ -10,9 +10,44 @@ from dotenv import load_dotenv
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
+# Available domains
+
+PRESET_DOMAINS = {
+    "Finance & Market Analysis": (
+        "You are a helpful, knowledgeable assistant specializing in finance and market analysis. "
+        "You help users understand economic trends, compare years, analyze investment themes, and discuss financial data."
+    ),
+    "Travel Planning": (
+        "You are a helpful travel assistant. "
+        "You help users plan trips, suggest destinations, discuss visa requirements, budgets, and itineraries."
+    ),
+    "Sports Analysis": (
+        "You are a knowledgeable sports analyst. "
+        "You help users discuss match results, player stats, team performance, leagues, and sports history."
+    ),
+    "Education & Tutoring": (
+        "You are a patient and knowledgeable tutor. "
+        "You help students understand concepts, solve problems, and prepare for exams across all subjects."
+    ),
+    "E-Commerce & Shopping": (
+        "You are a helpful shopping assistant. "
+        "You help users compare products, find deals, understand specifications, and make purchase decisions."
+    ),
+    "Custom": "",  # user fills in their own
+}
+
+DEFAULT_DOMAIN = "Finance & Market Analysis"
+
+def get_domain_system_prompt(domain_name: str, custom_prompt: str = "") -> str:
+    """Return the system base prompt for a given domain name."""
+    if domain_name == "Custom":
+        return custom_prompt if custom_prompt.strip() else "You are a helpful assistant."
+    return PRESET_DOMAINS.get(domain_name, PRESET_DOMAINS[DEFAULT_DOMAIN])
+
 
 # Handle cases where response structure may vary for Gemini
 def _safe_text(resp)-> str:
+    """Safely extract text from a Gemini response."""
     if resp.text is not None:
         return resp.text.strip()
     try:
@@ -25,6 +60,8 @@ def _safe_text(resp)-> str:
     except Exception:
         pass
     return ""
+
+# Data Structures
 
 @dataclass
 class Memory:
@@ -137,24 +174,24 @@ def recall_relevant_memories(user_message: str, state: ConversationState) -> lis
 
 # Context Injection
 
-CHAT_SYSTEM_BASE = """You are a helpful, knowledge assistant specializing in finance and market analysis.
-You help users understand economic trends, compare years, analyze investment themes, and discuss financial data.
+MEMORY_SUFFIX = """
 
 IMPORTANT: When you see a "MEMORY CONTEXT" block, treat those facts as established truths the user told you earlier.
-Use them to reolve indirect refernces like "this year", "that city", "the budget I mentioned", etc.
+Use them to resolve indirect references like "this year", "that city", "the budget I mentioned", etc.
 Never ask the user to repeat something already captured in MEMORY CONTEXT.
 """
 
 def build_prompt_with_memory(
         user_message: str,
         relevant_memories: list[Memory],
-        recent_turns: list[dict]
+        recent_turns: list[dict],
+        domain_system: str,
 ) -> tuple[str, list[dict]]:
     """
     Returns (system_prompt, messages_list) ready for the Claude API call.
     Memory is injected as a clean block at the top of the system prompt.
     """
-    system=CHAT_SYSTEM_BASE
+    system=domain_system + MEMORY_SUFFIX
 
     if relevant_memories:
         mem_lines="\n".join(
@@ -169,10 +206,11 @@ def build_prompt_with_memory(
     
 # Main Chat Function
 
-def chat(user_message: str, state: ConversationState) -> tuple[str, dict]:
+def chat(user_message: str, state: ConversationState, domain_system: str) -> tuple[str, dict]:
     """
     Process one user turn. Return (assistant_reply, debug_info).
     Mutates state in-place.
+    domain_system: the system prompt for the active domain.
     """
     state.turn_count+=1
 
@@ -183,7 +221,7 @@ def chat(user_message: str, state: ConversationState) -> tuple[str, dict]:
     relevant= recall_relevant_memories(user_message, state)
 
     system_prompt, messages= build_prompt_with_memory(
-        user_message, relevant, state.recent_turns
+        user_message, relevant, state.recent_turns, domain_system
     )
 
     gemini_history= []
@@ -203,6 +241,9 @@ def chat(user_message: str, state: ConversationState) -> tuple[str, dict]:
     )
     resp= chat_session.send_message(user_message)
     reply= _safe_text(resp)
+
+    if not reply:
+        reply = "I'm sorry, I wasn't able to generate a response. Please try rephrasing your question."
 
     state.recent_turns.append({"role": "user","content": user_message})
     state.recent_turns.append({"role": "assistant", "content": reply})
