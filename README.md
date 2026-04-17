@@ -1,122 +1,173 @@
 # Long-Context Memory Chatbot PoC
-Domain
-------
+## Domain
 
-**Finance / Market Analysis** — the bot helps users analyze economic trends, compare years, discuss investment sectors, and understand financial data.
+User-configurable at runtime. Preset options: **Finance & Market Analysis, Travel Planning, Sports Analysis, Education & Tutoring, E-Commerce & Shopping**, plus a free-text **Custom** mode. Domain is injected as the LLM system prompt and stored per chat session.
+
+* * *
+## Memory Approach
+
+The system uses **Supermemory AI** as the managed memory layer, combined with a local sliding window for short-range coherence.
+
+### Layer 1 — Supermemory AI (Long-Term, Cross-Turn Memory)
+
+After every completed exchange, the full turn is sent to [Supermemory](https://supermemory.ai/) via `client.add()`. Supermemory internally handles:
+
+- **Automatic fact extraction** — entities, preferences, dates, names, constraints
+- **User profile building**— maintains two sub-profiles per session:
+  - `profile.static` → stable long-term facts ("User is studying transformer architecture")
+  - `profile.dynamic` → recent activity ("Currently preparing for a RAG startup interview")
+- **Contradiction handling** — if a user corrects a fact, Supermemory updates it
+- **Semantic indexing** — all content is embedded and stored for vector retrieval
+
+Each chat session uses its `session_id` as the `container_tag`, keeping memory fully isolated per conversation.
+
+### Layer 2 — Short-Term Sliding Window
+
+The last 6 turns (3 exchanges) are kept in-memory as `recent_turns[]` and passed directly to Gemini as conversation history. This handles pronouns and local coherence within recent turns without any retrieval overhead.
 
 * * *
 
-Memory Approach
----------------
+## Why This Is Better Than the Original 3-LLM-Call Approach
 
-The system uses a **three-layer architecture** rather than a plain sliding window:
+| Approach | LLM calls/turn | Recall after 20 turns | Profile building | Latency |
+| --- | --- | --- | --- | --- |
+| Original (manual extract + recall) | 3 | ✅ manual key-value store | ❌ none | ~3–5s |
+| **Supermemory (current)** | **1** | ✅ semantic vector search | ✅ automatic | **~1–2s** |
 
-### Layer 1 — Long-Term Memory Store (`MemoryStore`)
+Additional advantages:
 
-A session-scoped key-value dictionary that maps semantic slugs to `Memory` objects. Each `Memory` stores:
-
-*   `key`: a short slug like `year`, `city`, `budget`, `sector`
-*   `value`: the extracted fact like `2024`, `Paris`, `$5000`, `AI and semiconductors`
-*   `raw_quote`: the verbatim user phrase that triggered extraction
-*   `turn`: which conversation turn produced this memory
-
-This store **persists for the entire session** regardless of how many turns pass.
-
-### Layer 2 — Short-Term Sliding Window (`TurnBuffer`)
-
-The last N full exchanges (default: 6 turns = 3 user+assistant pairs) are kept verbatim as `messages[]` for the main LLM call. This provides local coherence — pronouns and short-range context within recent turns work naturally.
-
-### Layer 3 — Memory Extraction + Recall Pipeline
-
-Every user turn runs two lightweight Gemini 2.5 flash calls before the main answer:
-
-1.  **Extractor** — sends the user message to Gemini with a strict JSON schema prompt. Gemini extracts any new entities/preferences stated. These are merged into the MemoryStore.
-2.  **Recaller** — sends the user message + full MemoryStore contents to Gemini, which returns only the keys that are relevant to resolve indirect references in the query.
-3.  **Context Injection** — the recalled memories are formatted into a `MEMORY CONTEXT` block appended to the system prompt of the main chat call. This cleanly separates memory from conversation history.
+- **No extraction prompt engineering** — Supermemory handles extraction internally, state-of-the-art on LongMemEval and LoCoMo benchmarks
+- **Semantic recall** — retrieves by meaning, not exact key match; handles paraphrases and indirect references naturally
+- **User profile** — automatically maintained, no manual aggregation needed
+- **Cross-session capable** — same `container_tag` across sessions = persistent memory (production-ready)
 
 * * *
 
-Why This Is Better Than Plain Short-Term Context
-------------------------------------------------
-
-
-|Approach           |Recall after 20 turns  |Handles "this year"    |Token cost             |
-|-------------------|-----------------------|-----------------------|-----------------------|
-|Full history window|✅ but grows unboundedly|✅                      |O(N) and expensive     |
-|Sliding window only|❌ early facts dropped  |❌ after window eviction|O(window)              |
-|This PoC (hybrid)  |✅ via MemoryStore      |✅ via recall pipeline  |O(window + small facts)|
-
-
-Key advantages:
-
-*   **Durability**: facts stated in turn 1 are available in turn 50 without paying for the full history
-*   **Explainability**: the Memory Inspector panel shows exactly what was stored and recalled
-*   **Selective injection**: only _relevant_ memories are injected per turn — no prompt bloat
-*   **Overwrite semantics**: if the user corrects a fact ("actually I meant 2023"), the store updates
-
-* * *
-
-How Recall Is Handled
----------------------
+## How Recall Is Handled
 
 ```
 User message
      │
-     ├──► [Extractor LLM call]  →  new Memory objects → MemoryStore
+     ├──► [Supermemory search.memories()]  →  top-5 semantically relevant past exchanges
+     ├──► [Supermemory profile()]          →  static facts + recent activity
      │
-     ├──► [Recaller LLM call]   →  relevant Memory keys → filtered list
-     │
-     └──► [Main Chat LLM call]
-              system: BASE_PROMPT + MEMORY CONTEXT (injected)
-              messages: recent_turns[-N:] + current user message
+     └──► [Gemini chat call]
+              system: DOMAIN_PROMPT + MEMORY CONTEXT (injected)
+              messages: recent_turns[-6:] + current user message
               → assistant reply
+     │
+     └──► [Supermemory add()]  →  stores completed exchange for future turns
 ```
 
-
-The MEMORY CONTEXT block looks like:
+The injected MEMORY CONTEXT block looks like:
 
 ```
---- MEMORY CONTEXT (facts the user stated earlier) ---
-  - year: 2024  (user said: "2024 as the reference year")
-  - sector: AI and semiconductors  (user said: "My investment focus is on AI and semiconductors")
+--- MEMORY CONTEXT ---
+[User Profile — Stable Facts]
+  • Studying Attention Is All You Need (Vaswani et al., 2017)
+  • Beginner-to-intermediate level, struggles with self-attention math
+
+[User Profile — Recent Activity]
+  • Preparing for ML interview at a RAG startup
+
+[Relevant Past Context]
+  • user: My target deadline is 3 weeks, 2 hours per day
 --- END MEMORY CONTEXT ---
 ```
 
+* * *
+## Feature: Chat History with TinyDB (NoSQL Persistence)
 
-The main LLM is instructed to treat this block as established truth and use it to resolve any indirect references in the question.
+### Why TinyDB
+
+TinyDB is a pure-Python, zero-setup, file-based NoSQL database. It requires no server, no configuration, and no external dependencies beyond a pip install. All data is stored in a single local `chats.json` file. This was chosen over SQLite (relational, requires schema) or Redis (requires a running server) because it matches the PoC's need for simple, document-oriented storage with no infrastructure overhead.
+
+### Schema
+
+Two TinyDB tables:
+
+**`sessions` table** — one document per chat conversation:
+
+json
+
+```json
+{
+  "session_id": "uuid4",
+  "title":      "First 40 chars of opening message…",
+  "domain":     "Finance & Market Analysis",
+  "created_at": "2024-01-01T10:00:00",
+  "updated_at": "2024-01-01T10:05:00"
+}
+```
+
+**`messages` table** — one document per message:
+
+json
+
+```json
+{
+  "session_id": "uuid4",
+  "role":       "assistant",
+  "content":    "Here is your analysis…",
+  "debug":      { "turn": 3, "profile_static": [...], ... },
+  "timestamp":  "2024-01-01T10:05:00"
+}
+```
+
+### ChatGPT-Style Sidebar
+
+The sidebar renders all past sessions as clickable buttons. The active session is highlighted. Each session shows its auto-generated title and domain label. A delete button (🗑) appears next to each session.
 
 * * *
 
-Limitations and Trade-Offs
---------------------------
+## Feature: User-Configurable Domain
 
-### Latency
+### Problem
 
-Each user turn makes **3 LLM calls** (extract, recall, answer). In practice:
+The original implementation had the chatbot persona hardcoded as a finance assistant in the system prompt. Changing the domain required editing source code.
 
-*   Extractor and Recaller use `max_tokens=500` and `max_tokens=200` respectively — they're fast
-*   Total overhead is very less
+### Solution
 
-### Extraction Accuracy
+The domain is now a runtime setting controlled from the sidebar. It is stored per session in TinyDB so loading an old chat restores its original domain.
 
-The extractor depends on Gemini correctly identifying extractable facts.
+### Preset Domains
 
-*   It will miss implicit preferences ("I like that kind of stock" with no prior context)
-*   It won't extract numeric relationships ("twice my earlier budget")
-*   **Mitigation**: prompt engineering and few-shot examples in `EXTRACTION_SYSTEM`
+| Domain | System Prompt Focus |
+| --- | --- |
+| Finance & Market Analysis | Economic trends, investments, financial data |
+| Travel Planning | Trip planning, destinations, budgets, itineraries |
+| Sports Analysis | Match results, player stats, team performance |
+| Education & Tutoring | Concepts, problem solving, exam preparation |
+| E-Commerce & Shopping | Product comparison, deals, specifications |
+| Custom | User provides their own free-text system prompt |
 
-### Key Collisions
+### How It Works
 
-If the user mentions "year" in two different contexts (calendar year vs fiscal year), the later value overwrites the earlier one. The store uses the most recent value per key.
+- A `selectbox` in the sidebar lets the user pick any preset domain
+- Selecting **Custom** reveals a `text_area` where the user types their own domain description — this becomes the full system prompt
+- The selected domain is passed as `domain_system` into `chat()` and `build_system_prompt()` on every turn
+- Changing domain mid-session takes effect immediately on the next message and updates the session record in TinyDB
+- The Supermemory `container_tag` remains the `session_id` regardless of domain — memories are domain-agnostic
 
-*   **Mitigation**: could use namespaced keys or a list-valued store; not needed for PoC scope
+* * *
 
+## Limitations and Trade-Offs
 
-### Token Budget
+### Memory Availability on Turn 1
 
-Very long sessions with many distinct facts will grow the MemoryStore. If all memories are recalled simultaneously, the injected block grows.
+Supermemory is queried before the turn is stored, so turn 1 retrieves nothing (empty store). From turn 2 onward, all prior context is searchable. This is by design — there is nothing to retrieve before the first message.
 
-*   **Mitigation**: the Recaller filters to only relevant keys; could also cap by recency or frequency
+### Asynchronous Indexing
+
+`client.add()` returns `status: queued` immediately. Supermemory processes and indexes content asynchronously, so very rapid successive messages may not yet be retrievable. In practice this is imperceptible at human conversation speed.
+
+### Network Dependency
+
+Unlike the original in-process key-value store, Supermemory requires two outbound API calls per turn (search + profile). A network failure gracefully degrades — errors are caught and the bot still responds using the sliding window alone.
+
+### Free Tier Limits
+
+Supermemory's free tier has rate limits. For a demo or PoC this is sufficient; production use requires a paid plan.
 
 * * *
 
@@ -142,7 +193,7 @@ bash
 
 ```
 pip install -r requirements.txt
-Add GEMINI_API_KEY to .env
+Add GEMINI_API_KEY and SUPERMEMORY_API_KEY to .env
 streamlit run app.py
 ```
 
@@ -151,16 +202,9 @@ streamlit run app.py
 Next Steps
 ----------
 
-Implement thread-based chat storage using a NoSQL database
-
+My next goal is to analyze the repository of Supermemory.ai to understand how their memory system is designed and implemented. Based on this analysis, I plan to explore a more secure approach by replicating or adapting their memory mechanism while avoiding reliance on their cloud database.
 
 Research enterprise-grade approaches for chat/thread persistence and scalability
-
-
-Update and adapt the chatbot to a new domain
-
-
-Set up and manage separate branches for different features (feature-based branching strategy)
 
 
 
@@ -184,3 +228,37 @@ Migrated APIs from Anthropic to Gemini
 Updated the codebase to align with Gemini’s response format
 Uploaded the project to GitHub
 ```
+
+### 17 April 2026
+
+```
+Added the feature to change the domain of the chatbot
+Used TinyDB NoSQL database that stores everything locally for saving chat history
+Optimized the approach from 3-layer memory architecture to Supermemory.ai
+
+```
+### Example Scenario
+
+![1](example_scenario/1.png)
+![2](example_scenario/2.png)
+![3](example_scenario/3.png)
+![4](example_scenario/4.png)
+![5](example_scenario/5.png)
+![6](example_scenario/6.png)
+![7](example_scenario/7.png)
+![8](example_scenario/8.png)
+![9](example_scenario/9.png)
+![10](example_scenario/10.png)
+![11](example_scenario/11.png)
+![12](example_scenario/12.png)
+![13](example_scenario/13.png)
+![14](example_scenario/14.png)
+![15](example_scenario/15.png)
+![16](example_scenario/16.png)
+![17](example_scenario/17.png)
+![18](example_scenario/18.png)
+![19](example_scenario/19.png)
+![20](example_scenario/20.png)
+![21](example_scenario/21.png)
+![22](example_scenario/22.png)
+![23](example_scenario/23.png)

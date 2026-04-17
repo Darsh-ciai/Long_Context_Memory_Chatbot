@@ -87,7 +87,7 @@ def save_message(session_id: str, role: str, content: str, debug: dict = None):
         "session_id": session_id,
         "role":       role,
         "content":    content,
-        "debug":      debug or {},
+        "debug":      debug,
         "timestamp":  _now(),
     })
     touch_session(session_id)

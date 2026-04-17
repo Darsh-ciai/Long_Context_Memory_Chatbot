@@ -1,14 +1,13 @@
-import json
 import os
-import re
 from dataclasses import dataclass, field
-from typing import Optional
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
+from supermemory import Supermemory
 
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+memory_client=Supermemory(api_key=os.getenv("SUPERMEMORY_API_KEY"))
 
 # Available domains
 
@@ -41,7 +40,7 @@ DEFAULT_DOMAIN = "Finance & Market Analysis"
 def get_domain_system_prompt(domain_name: str, custom_prompt: str = "") -> str:
     """Return the system base prompt for a given domain name."""
     if domain_name == "Custom":
-        return custom_prompt if custom_prompt.strip() else "You are a helpful assistant."
+        return custom_prompt.strip() if custom_prompt.strip() else "You are a helpful assistant."
     return PRESET_DOMAINS.get(domain_name, PRESET_DOMAINS[DEFAULT_DOMAIN])
 
 
@@ -64,112 +63,59 @@ def _safe_text(resp)-> str:
 # Data Structures
 
 @dataclass
-class Memory:
-    key: str
-    value:str
-    raw_quote: str
-    turn: int
-
-@dataclass
 class ConversationState:
-    memories: dict[str, Memory] = field(default_factory=dict)
     turn_count: int=0
     recent_turns: list[dict]= field(default_factory=list)
     WINDOW_SIZE: int=6
 
+# SUpermemory -  Add Conversation Turn
+def store_turn(session_id: str, user_message: str, assistant_reply: str, domain_name: str)->dict:
+    """Store the conversation turn and associated memories in Supermemory."""
+    content = f"user: {user_message}\nassistant: {assistant_reply}"
+    resp= memory_client.add(
+            content=content,
+            container_tag=session_id,
+            metadata={"domain":domain_name[:60]},
+    )
+    return {"id":resp.id, "status": resp.status}
 
-# Memory Extractor
-
-EXTRACTION_SYSTEM = """ You are a memory extraction assistant.
-Your ONLY job is to read a user message and extract factual entities or preferences they state.
-
-Output STRICT JSON with this schema:
-{
-    "memories": [
-        { "key": "<short_slug>", "value": "<extraction_value>", "raw_quote": "<verbatim user phrase>" }
-    ]
-}
-Keys MUST be short lowercase slugs: "year", "city", "budget", "name", "sport", "product", etc.
-Only extract EXPLICITLY stated facts. Do NOT infer.
-If nothing extractable, return: {"memories": []}
-
-Examples:
-User: "I'm thinking about 2024 as the reference year"
--> {"memories": [{"key":"year", "value":"2024", "raw_quote":"2024 as the reference year"}]}
-
-User: "My name is Arjun and I prefer vegetarian food"
--> {"memories":[{"key":"name","value":"Arjun","raw_quote":"My name is Arjun"},
-                {"key":"food_prefernces", "value":"vegetarian","raw_quote":"I prefer vegetarian food"}]}
-User: "What is the capital of France?"
--> {"memories": []}
-"""
-
-def extract_memories(user_message: str, turn: int)-> list[Memory]:
-    """Call Claude to extract structured facts from a single user message."""
+#Supermemory -  Retrieve relevant context
+def retrieve_context(session_id: str, user_message: str) -> dict:
+    """Retrieve relevant memories from Supermemory based on the current user message."""
+    memories= []
+    profile_static= []
+    profile_dynamic = []
+    # 1. Semantic memory search
     try:
-        resp= client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=user_message,
-            config=types.GenerateContentConfig(
-                system_instruction=EXTRACTION_SYSTEM,
-                max_output_tokens=500,
-            )
+        search_resp=memory_client.search.memories(
+            q=user_message,
+            container_tag=session_id,
+            search_mode="memories",
+            limit=5,
         )
-        raw= _safe_text(resp)
-        raw= re.sub(r"^```json\s*|```$","",raw, flags= re.MULTILINE).strip()
-        data= json.loads(raw)
-        memories = []
-        for m in data.get("memories",[]):
-            memories.append(Memory(
-                key=m["key"],
-                value=m["value"],
-                raw_quote=m.get("raw_quote",""),
-                turn=turn
-            ))
-        return memories
-    except Exception:
-        return []
+        for result in (search_resp.results or []):
+            text= result.memory or result.chunk or ""
+            if text:
+                memories.append(text.strip())
+    except Exception as e:
+        memories= [f"[search error: {e}]"]
 
-
-
-# Relevance Recall
-
-RECALL_SYSTEM= """You are a memory relevance assistant.
-GIven a user question and a json list of stored memories, return only the keys of memories
-that are RELEVANT to answer the question correctly.
-
-Output STRICT JSON: {"relevant_keys": ["key1","key2"]}
-If none relevant, return: {"relevant_keys":[]}
-
-Be liberal -> include a memory if it MIGHT help resolve a pronoun or indirect refernce
-like "this year","that city", "the earlier prefernce", "the budget I mentioned", etc.
-"""
-
-def recall_relevant_memories(user_message: str, state: ConversationState) -> list[Memory]:
-    """Ask Claude which stored memories are relevant to the current question."""
-    if not state.memories:
-        return []
-    mem_list=[
-        {"key": m.key, "value": m.value, "raw_quote": m.raw_quote, "stored_at_turn":m.turn}
-        for m in state.memories.values()
-    ]
+    # 2. User profile
     try:
-        prompt= f"User question: {user_message}\n\nStored memories:\n{json.dumps(mem_list)}"
-        resp= client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=RECALL_SYSTEM,
-                max_output_tokens=200,
-            )
+        profile_resp= memory_client.profile(
+            container_tag=session_id,
+            q=user_message,
         )
-        raw= _safe_text(resp)
-        raw= re.sub(r"^```json\s*|```$","", raw, flags=re.MULTILINE).strip()
-        data= json.loads(raw)
-        keys= data.get("relevant_keys",[])
-        return [state.memories[k] for k in keys if k in state.memories]
-    except Exception:
-        return list(state.memories.values())
+        prof = profile_resp.profile
+        profile_static= prof.static or []
+        profile_dynamic= prof.dynamic or []
+    except Exception as e:
+        profile_static= [f"[profile error: {e}]"]
+    return {
+        "memories": memories,
+        "profile_static": profile_static,
+        "profile_dynamic": profile_dynamic,
+    }
     
 
 # Context Injection
@@ -181,69 +127,77 @@ Use them to resolve indirect references like "this year", "that city", "the budg
 Never ask the user to repeat something already captured in MEMORY CONTEXT.
 """
 
-def build_prompt_with_memory(
-        user_message: str,
-        relevant_memories: list[Memory],
-        recent_turns: list[dict],
-        domain_system: str,
-) -> tuple[str, list[dict]]:
+def build_system_prompt(domain_system: str, context: dict) -> str:
     """
-    Returns (system_prompt, messages_list) ready for the Claude API call.
-    Memory is injected as a clean block at the top of the system prompt.
+    Returns the system prompt with memory context injected.
     """
     system=domain_system + MEMORY_SUFFIX
+    sections= []
+    if context["profile_static"]:
+        lines= "\n".join(f"- {f}" for f in context["profile_static"])
+        sections.append(f"[User Profile - Stable Facts]\n{lines}")
 
-    if relevant_memories:
-        mem_lines="\n".join(
-            f" - {m.key}:{m.value}  (user said: \"{m.raw_quote}\")"
-            for m in relevant_memories
-        )
-        system+= f"\n\n--- MEMORY CONTEXT (facts the user stated earlier) ---\n{mem_lines}\n--- END MEMORY CONTEXT ---"
-
-    messages= list(recent_turns)
-    messages.append({"role":"user","content": user_message})
-    return system, messages
+    if context["profile_dynamic"]:
+        lines= "\n".join(f"- {f}" for f in context["profile_dynamic"])
+        sections.append(f"[User Profile - Recent Activity]\n{lines}")
     
-# Main Chat Function
+    if context["memories"]:
+        lines= "\n".join(f"- {m}" for m in context["memories"])
+        sections.append(f"[Relevant Past Context]\n{lines}")
 
-def chat(user_message: str, state: ConversationState, domain_system: str) -> tuple[str, dict]:
+    if sections:
+        block = "\n\n".join(sections)
+        system += f"\n\n--- MEMORY CONTEXT ---\n{block}\n--- End of MEMORY CONTEXT ---"
+
+    return system
+
+
+    # Main Chat Function
+
+def chat(user_message: str, state: ConversationState, domain_system: str, session_id: str) -> tuple[str, dict]:
     """
     Process one user turn. Return (assistant_reply, debug_info).
-    Mutates state in-place.
-    domain_system: the system prompt for the active domain.
+    session_id is used as the Supermemory container tag to store and retrieve memories.
     """
     state.turn_count+=1
 
-    new_memories=extract_memories(user_message, state.turn_count)
-    for m in new_memories:
-        state.memories[m.key]=m
-    
-    relevant= recall_relevant_memories(user_message, state)
+    # 1. Retrieve relevant memories + user profile from Supermemory
+    context = retrieve_context(session_id, user_message)
 
-    system_prompt, messages= build_prompt_with_memory(
-        user_message, relevant, state.recent_turns, domain_system
-    )
+    # 2. Build system prompt with memory context injected
+    system_prompt= build_system_prompt(domain_system, context)
 
+    # 3. Build gemini history from sliding window
     gemini_history= []
-    for msg in messages[:-1]: #exclude current user message
+    for msg in state.recent_turns:
         role= "user" if msg["role"]=="user" else "model"
         gemini_history.append(types.Content(
             role=role,
             parts=[types.Part(text=msg["content"])]
         ))
+    
+    # 4. Call Gemini
     chat_session= client.chats.create(
         model= "gemini-2.5-flash",
         config= types.GenerateContentConfig(
             system_instruction=system_prompt,
-            max_output_tokens=1000,
+            max_output_tokens=4000,
         ),
-        history=gemini_history
+        history=gemini_history,
     )
     resp= chat_session.send_message(user_message)
     reply= _safe_text(resp)
-
     if not reply:
         reply = "I'm sorry, I wasn't able to generate a response. Please try rephrasing your question."
+
+    # 5. Store the turn and extracted memories in Supermemory
+    store_result={}
+    try:
+        store_result= store_turn(session_id, user_message, reply, domain_system[:60])
+    except Exception as e:
+        store_result={"error": str(e)}
+
+    # 6. Update sliding window
 
     state.recent_turns.append({"role": "user","content": user_message})
     state.recent_turns.append({"role": "assistant", "content": reply})
@@ -252,9 +206,11 @@ def chat(user_message: str, state: ConversationState, domain_system: str) -> tup
 
     debug={
         "turn": state.turn_count,
-        "newly_stored":[{"key":m.key,"value":m.value} for m in new_memories],
-        "memories_recalled":[{"key":m.key, "value":m.value} for m in relevant],
-        "all_memories":{k: v.value for k, v in state.memories.items()},
+        "store_result": store_result,
+        "supermemory_results":len([m for m in context["memories"] if not m.startswith("[")]),
+        "memories_injected": context["memories"],
+        "profile_static": context["profile_static"],
+        "profile_dynamic": context["profile_dynamic"],
         "recent_window_turns": len(state.recent_turns)//2,
     }
 

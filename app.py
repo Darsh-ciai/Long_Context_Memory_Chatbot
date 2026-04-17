@@ -21,7 +21,7 @@ st.set_page_config(
 if "active_session_id" not in st.session_state:
     st.session_state.active_session_id= None
 if "conv_state" not in st.session_state:
-    st.session_state.conv_state= ConversationState()
+    st.session_state.conv_state= None
 if "domain_name" not in st.session_state:
     st.session_state.domain_name= DEFAULT_DOMAIN
 if "custom_domain_prompt" not in st.session_state:
@@ -39,7 +39,8 @@ def _load_session(session_id: str):
     state= ConversationState()
     for m in msgs:
         state.recent_turns.append({"role": m["role"], "content": m["content"]})
-        state.turn_count+=1 if m["role"]=="user" else 0
+        if m["role"] =="user":
+            state.turn_count+=1
     # Trim to window
     if len(state.recent_turns)> state.WINDOW_SIZE*2:
         state.recent_turns= state.recent_turns[-(state.WINDOW_SIZE*2):]
@@ -53,7 +54,6 @@ def _new_chat():
 # Sidebar - Memory Inspector
 
 with st.sidebar:
-
     # New Chat button
     if st.button("New Chat", use_container_width=True):
         _new_chat()
@@ -72,7 +72,7 @@ with st.sidebar:
 
     if selected_domain == "Custom":
         custom_prompt= st.text_area(
-            "Enter custom system prompt for the chatbot:",
+            "Describe your domain:",
             value= st.session_state.custom_domain_prompt,
             height=100,
             placeholder="E.g., You are a medical assistant helping doctors with clinical quesries...",
@@ -123,18 +123,31 @@ with st.sidebar:
 
     # Memory Inspector
     st.subheader("Memory Inspector")
-    state =  st.session_state.conv_state
-    if state and state.memories:
-        for key, mem in state.memories.items():
-            st.markdown(f"**`{key}`** -> `{mem.value}`") 
-            st.caption(f'_"{mem.raw_quote}"_ (turn {mem.turn})')
-            st.divider()
+    sid = st.session_state.active_session_id
+    if sid:
+        all_msgs= get_messages(sid)
+        last_dbg = None
+        for m in reversed(all_msgs):
+            if m["role"] == "assistant" and m.get("debug"):
+                last_dbg= m["debug"]
+                break
+        if last_dbg:
+            if last_dbg.get("profile_static"):
+                st.markdown("**Stable Facts**")
+                for f in last_dbg["profile_static"]:
+                    st.markdown(f"- {f}")
+            if last_dbg.get("profile_dynamic"):
+                st.markdown("**Recent Activity**")
+                for f in last_dbg["profile_dynamic"]:
+                    st.markdown(f"- {f}")
+            if not last_dbg.get("profile_static") and not last_dbg.get("profile_dynamic"):
+                st.info("Profile builds up as you chat.")
+        else:
+            st.info("No memories yet. Start chatting!")
     else:
-        st.info("No memories stored yet. Start chatting!")
-    
-    if state:
-        st.markdown(f"**Turn count:** {state.turn_count}")
-        st.markdown(f"**Window size:**{len(state.recent_turns)//2} turns")
+        st.info("Start or open a chat to see memories here.")
+    if st.session_state.conv_state:
+        st.markdown(f"**Turns:** {st.session_state.conv_state.turn_count}")
 
 
 # Main Chat Interface
@@ -144,8 +157,7 @@ domain_system= get_domain_system_prompt(active_domain, st.session_state.custom_d
 
 st.title(f" Memory Chatbot - {active_domain} Domain")
 st.caption(
-    "Chat with the bot. It will remember facts you mention and recall them later, even after many unrelated messages."
-    f"Current domain: **{active_domain}**. You can change the domain or customize the system prompt from the sidebar."
+    "Powered by **Supermemory** for memory management and **Google Gemini**"
 )
 
 col_chat, col_debug = st.columns([3,1])
@@ -173,10 +185,10 @@ with col_chat:
         with st.chat_message("user"):
             st.markdown(user_input)
         with st.spinner("Thinking..."):
-            reply, debug= chat(user_input, st.session_state.conv_state, domain_system)
+            reply, debug= chat(user_input, st.session_state.conv_state, domain_system, sid)
         with st.chat_message("assistant"):
             st.markdown(reply)
-        save_message(sid, "user", user_input, {})
+        save_message(sid, "user", user_input, None)
         save_message(sid, "assistant", reply, debug)
 
         all_msgs= get_messages(sid)
@@ -191,33 +203,43 @@ with col_debug:
     st.subheader("Last Turn Debug")
 
     sid = st.session_state.active_session_id
-    last_debug= None
+    last_dbg= None
     if sid:
-        all_msgs= get_messages(sid)
-        for m in reversed(all_msgs):
-            if m["role"] == "assistant" and m.get("debug"):
-                last_debug= m["debug"]
+        for m in reversed(get_messages(sid)):
+            if m["role"] == "assistant" and "debug" in m and m["debug"] and "turn" in m["debug"]:
+                last_dbg= m["debug"]
                 break
-    if last_debug:
-        st.markdown(f"**Turn:** {last_debug.get('turn', '-')}")
+    if last_dbg:
+        st.markdown(f"**Turn:** {last_dbg.get('turn', '-')}")
+        st.markdown(f"**Supermemory hits:** {last_dbg.get('supermemory_results', 0)}")
 
-        st.markdown("**Newly Stored:**")
-        if last_debug.get("newly_stored"):
-            for m in last_debug["newly_stored"]:
-                st.success(f"`{m['key']}`=`{m['value']}`")
+        store= last_dbg.get('store_result', {})
+        if 'error' in store:
+            st.error(f"Error storing turn in Supermemory: {store['error']}")
         else:
-            st.caption("_(none this turn)_")
-        st.markdown("**Memories Recalled/Injected:**")
-        if last_debug.get("memories_recalled"):
-            for m in last_debug["memories_recalled"]:
-                st.info(f"`{m['key']}`= `{m['value']}`")
+            st.success(f"Stored ID: {store.get('id', '?')}, status: {store.get('status', '?')}")
+
+        st.markdown("**Memories Injected:**")
+        mems = last_dbg.get("memories_injected", [])
+        if mems:
+            for m in mems:
+                st.info(m[:120]+("…" if len(m)>120 else ""))
         else:
-            st.caption("_(none needed)_")
-        st.markdown("**All Memories:**")
-        if last_debug.get("all_memories"):
-            st.json(last_debug["all_memories"])
+            st.caption("_(none retrieved)_")
+        st.markdown("**Profile - Stable Facts:**")
+        sf= last_dbg.get("profile_static", [])
+        if sf:
+            for f in sf:
+                st.success(f)
         else:
-            st.caption("_(empty)_")
-        st.markdown(f"**Window:** {last_debug.get('recent_window_turns', 0)} turns")
+            st.caption("_(building...)_")
+        st.markdown("**Profile - Recent Activity:**")
+        da= last_dbg.get("profile_dynamic", [])
+        if da:
+            for f in da:
+                st.warning(f)
+        else:
+            st.caption("_(building...)_")
+        st.markdown(f"**Window:** {last_dbg.get('recent_window_turns', 0)} turns")
     else:
         st.info("Debug info appears here after the first message.")

@@ -4,3 +4,4 @@ __pycache__/
 *.pyo
 .vscode/
 .venv/
+chats.json
