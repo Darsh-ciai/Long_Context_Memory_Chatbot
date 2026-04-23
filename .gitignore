@@ -5,3 +5,10 @@ __pycache__/
 .vscode/
 .venv/
 chats.json
+
+memories/
+memories.db
+example_scenario/
+
+
+

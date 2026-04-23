@@ -1,5 +1,19 @@
-streamlit>=1.35.0
-google-genai
-python-dotenv
+# ── Remove these (Supermemory no longer needed) ──────────────────────────────
+# supermemory
+# google-generativeai  (or google-genai — deepagents uses langchain-google-genai)
+
+# ── Add these ─────────────────────────────────────────────────────────────────
+deepagents>=0.5.2
+langgraph
+langgraph-checkpoint
+langchain-google-genai      # deepagents uses this under the hood for google_genai/ models
+langchain-core
+
+# ── Keep these (unchanged) ────────────────────────────────────────────────────
+streamlit
 tinydb
-supermemory
+python-dotenv
+
+# ── Environment variables needed ─────────────────────────────────────────────
+# GOOGLE_API_KEY=<your Gemini key>   ← deepagents reads this automatically
+# (remove GEMINI_API_KEY / SUPERMEMORY_API_KEY from .env)

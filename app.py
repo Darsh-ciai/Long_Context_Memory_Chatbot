@@ -3,6 +3,7 @@ from memory_engine import (
     chat, ConversationState,
     PRESET_DOMAINS, DEFAULT_DOMAIN,
     get_domain_system_prompt,
+    get_memory_files,
 )
 from chat_store import (
     create_session, get_all_sessions, get_session,
@@ -11,97 +12,94 @@ from chat_store import (
     delete_session,
 )
 
+st.set_page_config(page_title="Memory Chatbot PoC", layout="wide")
 
-st.set_page_config(
-    page_title="Memory Chatbot PoC",
-    layout="wide"
-)
-
+# ─────────────────────────────────────────────────────────
 # Session State
+# ─────────────────────────────────────────────────────────
 if "active_session_id" not in st.session_state:
-    st.session_state.active_session_id= None
+    st.session_state.active_session_id = None
 if "conv_state" not in st.session_state:
-    st.session_state.conv_state= None
+    st.session_state.conv_state = None
 if "domain_name" not in st.session_state:
-    st.session_state.domain_name= DEFAULT_DOMAIN
+    st.session_state.domain_name = DEFAULT_DOMAIN
 if "custom_domain_prompt" not in st.session_state:
-    st.session_state.custom_domain_prompt= ""
+    st.session_state.custom_domain_prompt = ""
+
 
 def _load_session(session_id: str):
-    """Load an existing session from DB into  session state."""
-    sess= get_session(session_id)
+    """Load an existing session from DB into session state."""
+    sess = get_session(session_id)
     if not sess:
         return
-    st.session_state.active_session_id= session_id
-    st.session_state.domain_name= sess.get("domain", DEFAULT_DOMAIN)
-    # Rebuild conversation state from stored messages
+    st.session_state.active_session_id = session_id
+    st.session_state.domain_name = sess.get("domain", DEFAULT_DOMAIN)
     msgs = get_messages(session_id)
-    state= ConversationState()
+    state = ConversationState()
     for m in msgs:
         state.recent_turns.append({"role": m["role"], "content": m["content"]})
-        if m["role"] =="user":
-            state.turn_count+=1
-    # Trim to window
-    if len(state.recent_turns)> state.WINDOW_SIZE*2:
-        state.recent_turns= state.recent_turns[-(state.WINDOW_SIZE*2):]
-    st.session_state.conv_state= state
+        if m["role"] == "user":
+            state.turn_count += 1
+    if len(state.recent_turns) > state.WINDOW_SIZE * 2:
+        state.recent_turns = state.recent_turns[-(state.WINDOW_SIZE * 2):]
+    st.session_state.conv_state = state
+
 
 def _new_chat():
-    """Start a new chat (no DB entry yet - created on first message send)."""
-    st.session_state.active_session_id= None
-    st.session_state.conv_state= ConversationState()
+    """Start a new chat (DB entry created on first message)."""
+    st.session_state.active_session_id = None
+    st.session_state.conv_state = ConversationState()
 
-# Sidebar - Memory Inspector
 
+# ─────────────────────────────────────────────────────────
+# Sidebar
+# ─────────────────────────────────────────────────────────
 with st.sidebar:
-    # New Chat button
     if st.button("New Chat", use_container_width=True):
         _new_chat()
         st.rerun()
     st.markdown("---")
 
-    # Domain Selection
+    # Domain selection
     st.subheader("Domain")
-    domain_options= list(PRESET_DOMAINS.keys())
-    selected_domain= st.selectbox(
+    domain_options = list(PRESET_DOMAINS.keys())
+    selected_domain = st.selectbox(
         "Choose Chatbot Domain",
-        options= domain_options,
-        index= domain_options.index(st.session_state.domain_name) if st.session_state.domain_name in domain_options else 0,
+        options=domain_options,
+        index=domain_options.index(st.session_state.domain_name)
+              if st.session_state.domain_name in domain_options else 0,
         label_visibility="collapsed",
     )
-
     if selected_domain == "Custom":
-        custom_prompt= st.text_area(
+        custom_prompt = st.text_area(
             "Describe your domain:",
-            value= st.session_state.custom_domain_prompt,
+            value=st.session_state.custom_domain_prompt,
             height=100,
-            placeholder="E.g., You are a medical assistant helping doctors with clinical quesries...",
+            placeholder="E.g., You are a medical assistant helping doctors with clinical queries...",
         )
-        st.session_state.custom_domain_prompt= custom_prompt
+        st.session_state.custom_domain_prompt = custom_prompt
     else:
-        custom_prompt= ""
+        custom_prompt = ""
 
     if selected_domain != st.session_state.domain_name:
-        st.session_state.domain_name= selected_domain
+        st.session_state.domain_name = selected_domain
         if st.session_state.active_session_id:
             update_session_domain(st.session_state.active_session_id, selected_domain)
         st.rerun()
     st.markdown("---")
 
-    # Chat History
+    # Chat history
     st.subheader("Chat History")
-    all_sessions= get_all_sessions()
-
+    all_sessions = get_all_sessions()
     if not all_sessions:
         st.caption("No previous chat sessions. Start a new chat!")
     else:
         for sess in all_sessions:
-            sid=sess["session_id"]
-            title= sess.get("title", "Untitled")
+            sid = sess["session_id"]
+            title = sess.get("title", "Untitled")
             domain = sess.get("domain", "")
-            is_active= sid == st.session_state.active_session_id
-
-            col_btn, col_del= st.columns([5, 1])
+            is_active = sid == st.session_state.active_session_id
+            col_btn, col_del = st.columns([5, 1])
             with col_btn:
                 label = f"**{title}**" if is_active else title
                 if st.button(
@@ -121,125 +119,112 @@ with st.sidebar:
             st.caption(f"_{domain}_")
     st.markdown("---")
 
-    # Memory Inspector
+    # Memory Inspector — shows live /memories/ filesystem
     st.subheader("Memory Inspector")
     sid = st.session_state.active_session_id
     if sid:
-        all_msgs= get_messages(sid)
-        last_dbg = None
-        for m in reversed(all_msgs):
-            if m["role"] == "assistant" and m.get("debug"):
-                last_dbg= m["debug"]
-                break
-        if last_dbg:
-            if last_dbg.get("profile_static"):
-                st.markdown("**Stable Facts**")
-                for f in last_dbg["profile_static"]:
-                    st.markdown(f"- {f}")
-            if last_dbg.get("profile_dynamic"):
-                st.markdown("**Recent Activity**")
-                for f in last_dbg["profile_dynamic"]:
-                    st.markdown(f"- {f}")
-            if not last_dbg.get("profile_static") and not last_dbg.get("profile_dynamic"):
-                st.info("Profile builds up as you chat.")
+        memory_files = get_memory_files(sid)
+        if memory_files and "_error" not in memory_files:
+            for fname, content in memory_files.items():
+                with st.expander(f"📄 {fname}", expanded=False):
+                    st.text(content)
+        elif "_error" in memory_files:
+            st.error(memory_files["_error"])
         else:
-            st.info("No memories yet. Start chatting!")
+            st.info("No memories yet. The agent will start writing to /memories/ as you chat.")
     else:
         st.info("Start or open a chat to see memories here.")
+
     if st.session_state.conv_state:
         st.markdown(f"**Turns:** {st.session_state.conv_state.turn_count}")
 
 
+# ─────────────────────────────────────────────────────────
 # Main Chat Interface
+# ─────────────────────────────────────────────────────────
+active_domain = st.session_state.domain_name
+domain_system = get_domain_system_prompt(active_domain, st.session_state.custom_domain_prompt)
 
-active_domain= st.session_state.domain_name
-domain_system= get_domain_system_prompt(active_domain, st.session_state.custom_domain_prompt)
+st.title(f"Memory Chatbot — {active_domain}")
+st.caption("Powered by **Deep Agents** (LangGraph) for long-term memory · **Google Gemini** for responses")
 
-st.title(f" Memory Chatbot - {active_domain} Domain")
-st.caption(
-    "Powered by **Supermemory** for memory management and **Google Gemini**"
-)
+col_chat, col_debug = st.columns([3, 1])
 
-col_chat, col_debug = st.columns([3,1])
 with col_chat:
     st.subheader("Chat")
-
-    # Load messages from DB if we have an active session
     sid = st.session_state.active_session_id
-    db_messages= get_messages(sid) if sid else []
+    db_messages = get_messages(sid) if sid else []
 
-    # Render Chat History
     for m in db_messages:
         with st.chat_message(m["role"]):
             st.markdown(m["content"])
+
     placeholder = f"Ask something about {active_domain.lower()}, or reference earlier context..."
     user_input = st.chat_input(placeholder)
+
     if user_input:
         if st.session_state.conv_state is None:
-            st.session_state.conv_state= ConversationState()
+            st.session_state.conv_state = ConversationState()
         if st.session_state.active_session_id is None:
-            new_sid= create_session(active_domain, user_input)
-            st.session_state.active_session_id= new_sid
+            new_sid = create_session(active_domain, user_input)
+            st.session_state.active_session_id = new_sid
         sid = st.session_state.active_session_id
 
         with st.chat_message("user"):
             st.markdown(user_input)
         with st.spinner("Thinking..."):
-            reply, debug= chat(user_input, st.session_state.conv_state, domain_system, sid)
+            reply, debug = chat(user_input, st.session_state.conv_state, domain_system, sid)
         with st.chat_message("assistant"):
             st.markdown(reply)
+
         save_message(sid, "user", user_input, None)
         save_message(sid, "assistant", reply, debug)
 
-        all_msgs= get_messages(sid)
+        all_msgs = get_messages(sid)
         if len(all_msgs) == 2:
             update_session_title(sid, user_input)
         st.rerun()
 
 
+# ─────────────────────────────────────────────────────────
 # Debug Panel
-
+# ─────────────────────────────────────────────────────────
 with col_debug:
     st.subheader("Last Turn Debug")
 
     sid = st.session_state.active_session_id
-    last_dbg= None
+    last_dbg = None
     if sid:
         for m in reversed(get_messages(sid)):
-            if m["role"] == "assistant" and "debug" in m and m["debug"] and "turn" in m["debug"]:
-                last_dbg= m["debug"]
+            if m["role"] == "assistant" and m.get("debug") and "turn" in m.get("debug", {}):
+                last_dbg = m["debug"]
                 break
+
     if last_dbg:
         st.markdown(f"**Turn:** {last_dbg.get('turn', '-')}")
-        st.markdown(f"**Supermemory hits:** {last_dbg.get('supermemory_results', 0)}")
+        st.markdown(f"**Window turns:** {last_dbg.get('recent_window_turns', 0)}")
 
-        store= last_dbg.get('store_result', {})
-        if 'error' in store:
-            st.error(f"Error storing turn in Supermemory: {store['error']}")
-        else:
-            st.success(f"Stored ID: {store.get('id', '?')}, status: {store.get('status', '?')}")
+        # Memory filesystem snapshot
+        st.markdown("---")
+        st.markdown("**📂 /memories/ filesystem**")
+        memory_files = last_dbg.get("memory_files", {})
+        file_count = last_dbg.get("memory_file_count", 0)
 
-        st.markdown("**Memories Injected:**")
-        mems = last_dbg.get("memories_injected", [])
-        if mems:
-            for m in mems:
-                st.info(m[:120]+("…" if len(m)>120 else ""))
+        if file_count == 0:
+            st.caption("_(no files written yet)_")
+        elif "_error" in memory_files:
+            st.error(memory_files["_error"])
         else:
-            st.caption("_(none retrieved)_")
-        st.markdown("**Profile - Stable Facts:**")
-        sf= last_dbg.get("profile_static", [])
-        if sf:
-            for f in sf:
-                st.success(f)
-        else:
-            st.caption("_(building...)_")
-        st.markdown("**Profile - Recent Activity:**")
-        da= last_dbg.get("profile_dynamic", [])
-        if da:
-            for f in da:
-                st.warning(f)
-        else:
-            st.caption("_(building...)_")
-        st.markdown(f"**Window:** {last_dbg.get('recent_window_turns', 0)} turns")
+            st.caption(f"{file_count} file(s) in persistent memory")
+            for fname, content in memory_files.items():
+                with st.expander(f"📄 {fname}", expanded=True):
+                    st.text(content[:400] + ("…" if len(content) > 400 else ""))
+
+        st.markdown("---")
+        st.markdown("**Memory backend:** Deep Agents / LangGraph Store")
+        st.caption(
+            "The agent autonomously reads and writes `/memories/*.txt` files. "
+            "Each file persists across all sessions for this user."
+        )
     else:
         st.info("Debug info appears here after the first message.")
