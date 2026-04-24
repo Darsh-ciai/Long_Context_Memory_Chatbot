@@ -4,6 +4,7 @@ from memory_engine import (
     PRESET_DOMAINS, DEFAULT_DOMAIN,
     get_domain_system_prompt,
     get_memory_files,
+    create_store,
 )
 from chat_store import (
     create_session, get_all_sessions, get_session,
@@ -15,8 +16,30 @@ from chat_store import (
 st.set_page_config(page_title="Memory Chatbot PoC", layout="wide")
 
 # ─────────────────────────────────────────────────────────
-# Session State
+# Persistent session_state initialisation
+#
+# Everything that must survive a Streamlit rerun lives here.
+# Streamlit reruns the entire script top-to-bottom on every
+# interaction, so module-level variables are re-created each
+# time. st.session_state is the only safe place for objects
+# that must persist within a browser session.
+#
+#   lm_store    — the InMemoryStore the agent writes to.
+#                 A single instance shared across all chat
+#                 sessions in this browser tab.
+#
+#   agent_cache — dict[system_prompt → agent] so agents are
+#                 reused across reruns instead of rebuilt on
+#                 every message, which would discard their
+#                 in-memory checkpointer history.
 # ─────────────────────────────────────────────────────────
+
+if "lm_store" not in st.session_state:
+    st.session_state.lm_store = create_store()   # InMemoryStore locally, None on LangSmith
+
+if "agent_cache" not in st.session_state:
+    st.session_state.agent_cache = {}
+
 if "active_session_id" not in st.session_state:
     st.session_state.active_session_id = None
 if "conv_state" not in st.session_state:
@@ -123,11 +146,13 @@ with st.sidebar:
     st.subheader("Memory Inspector")
     sid = st.session_state.active_session_id
     if sid:
-        memory_files = get_memory_files(sid)
-        if memory_files and "_error" not in memory_files:
+        memory_files = get_memory_files(st.session_state.lm_store, sid)
+        if memory_files and "_error" not in memory_files and "_info" not in memory_files:
             for fname, content in memory_files.items():
                 with st.expander(f"📄 {fname}", expanded=False):
                     st.text(content)
+        elif "_info" in memory_files:
+            st.info(memory_files["_info"])
         elif "_error" in memory_files:
             st.error(memory_files["_error"])
         else:
@@ -173,7 +198,14 @@ with col_chat:
         with st.chat_message("user"):
             st.markdown(user_input)
         with st.spinner("Thinking..."):
-            reply, debug = chat(user_input, st.session_state.conv_state, domain_system, sid)
+            reply, debug = chat(
+                user_message=user_input,
+                state=st.session_state.conv_state,
+                domain_system=domain_system,
+                session_id=sid,
+                store=st.session_state.lm_store,        # ← pass the persistent store
+                agent_cache=st.session_state.agent_cache,  # ← pass the persistent cache
+            )
         with st.chat_message("assistant"):
             st.markdown(reply)
 
@@ -214,6 +246,8 @@ with col_debug:
             st.caption("_(no files written yet)_")
         elif "_error" in memory_files:
             st.error(memory_files["_error"])
+        elif "_info" in memory_files:
+            st.info(memory_files["_info"])
         else:
             st.caption(f"{file_count} file(s) in persistent memory")
             for fname, content in memory_files.items():
@@ -223,7 +257,7 @@ with col_debug:
         st.markdown("---")
         st.markdown("**Memory backend:** Deep Agents / LangGraph Store")
         st.caption(
-            "The agent autonomously reads and writes `/memories/*.txt` files. "
+            "The agent autonomously reads and writes `/memories/*.md` files. "
             "Each file persists across all sessions for this user."
         )
     else:

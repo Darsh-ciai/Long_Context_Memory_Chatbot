@@ -5,59 +5,69 @@ from dotenv import load_dotenv
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, StateBackend, StoreBackend
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.store.memory import InMemoryStore
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 load_dotenv()
 os.environ.setdefault("GOOGLE_API_KEY", os.getenv("GEMINI_API_KEY", ""))
 
-# ─────────────────────────────────────────────────────────
-# Store
-#
-# LangSmith (LANGSMITH_API_KEY set):
-#   Omit store= entirely. LangSmith auto-provisions a persistent
-#   store and sets namespace to (assistant_id, "filesystem").
-#
-# Local (no LangSmith):
-#   Pass store=SqliteStore so memories survive restarts.
-#   Use a fixed namespace so ALL threads share the same memory.
-# ─────────────────────────────────────────────────────────
-
 _use_langsmith = bool(os.getenv("LANGSMITH_API_KEY"))
 
-if _use_langsmith:
-    _store = None   # LangSmith provisions it automatically
-else:
-    from langgraph.store.sqlite import SqliteStore
-    from langgraph.checkpoint.sqlite import SqliteSaver
-    _DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memories.db")
-    _store_ctx = SqliteStore.from_conn_string(_DB_PATH)
-    _store = _store_ctx.__enter__()
-    _store.setup()
+# ─────────────────────────────────────────────────────────
+# Checkpointer
+#
+# MemorySaver is kept at module level — it is stateless
+# configuration, not data, so it is safe to share across
+# reruns and does not need to live in session_state.
+# ─────────────────────────────────────────────────────────
 
 _checkpointer = MemorySaver()
 
+
 # ─────────────────────────────────────────────────────────
-# Backend — direct instances, no factory/lambda (per docs v0.5+)
+# Store factory
 #
-# LangSmith:  StoreBackend() with no namespace → uses (assistant_id, "filesystem")
-#             automatically → all threads share memory ✅
+# Called once by the Streamlit app and stored in
+# st.session_state so the same instance survives reruns.
 #
-# Local:      StoreBackend(namespace=lambda rt: ("chatbot", "filesystem"))
-#             → fixed namespace → all threads share memory ✅
+# LangSmith: returns None — the platform provisions its own
+#            store automatically.
+# Local:     returns a fresh InMemoryStore instance.
 # ─────────────────────────────────────────────────────────
 
-if _use_langsmith:
-    _persistent = StoreBackend()   # namespace auto-managed by LangSmith
-else:
-    _persistent = StoreBackend(
-        namespace=lambda rt: ("chatbot", "filesystem"),
-    )
+def create_store():
+    """
+    Create and return the LangGraph store for this session.
+    The caller (app.py) is responsible for keeping this instance
+    alive in st.session_state across Streamlit reruns.
+    """
+    if _use_langsmith:
+        return None
+    return InMemoryStore()
+
+
+# ─────────────────────────────────────────────────────────
+# Backend — direct instances (deepagents >= 0.5.0)
+#
+# From 0.5.0 onwards, StateBackend and StoreBackend resolve
+# their runtime context (state, store) internally via
+# LangGraph's get_config() / get_store() helpers.
+# Passing a runtime argument is deprecated and causes tool
+# call failures in 0.5.x — use direct instances instead.
+#
+# Namespace ("chatbot", "filesystem") means ALL threads for
+# this user share the same memory — truly cross-conversation.
+# ─────────────────────────────────────────────────────────
 
 _backend = CompositeBackend(
-    default=StateBackend(),         # /workspace/* — ephemeral scratch
+    default=StateBackend(),
     routes={
-        "/memories/": _persistent,  # /memories/* — persistent across threads
-        "/skills/":   _persistent,  # /skills/*   — persistent across threads
+        "/memories/": StoreBackend(
+            namespace=lambda rt: ("chatbot", "filesystem"),
+        ),
+        "/skills/": StoreBackend(
+            namespace=lambda rt: ("chatbot", "filesystem"),
+        ),
     },
 )
 
@@ -100,7 +110,12 @@ def get_domain_system_prompt(domain_name: str, custom_prompt: str = "") -> str:
 
 
 # ─────────────────────────────────────────────────────────
-# System prompt
+# System prompt — memory suffix
+#
+# Pure DeepAgents style: the agent is instructed to use
+# ls / read_file / write_file tools to manage memory.
+# The system does NOT inject memory into the prompt.
+# The agent actively queries the filesystem each turn.
 # ─────────────────────────────────────────────────────────
 
 MEMORY_SYSTEM_SUFFIX = """
@@ -111,29 +126,34 @@ You have a persistent virtual filesystem. Path routing:
   /skills/    → permanent storage for reusable procedures you learn
   /workspace/ → scratch space, disappears when this conversation ends
 
-On EVERY turn:
-1. Call `ls /memories/` to check what memory files exist.
-2. `read_file` any relevant files before answering.
-3. After EVERY user message, decide if anything is worth remembering and
-   write or update the appropriate file immediately — do not wait:
+### CRITICAL — every turn must end with a text reply to the user.
+Tool calls (ls, read_file, write_file) and your text reply MUST happen
+in the same turn. Do not end a turn on a tool call alone. After finishing
+all tool calls, always write a plain conversational reply before finishing.
 
-     /memories/profile.md
-         - Stable facts: name, age, job, salary, location, goals
+### Memory read
+At the START of every turn:
+1. `ls /memories/` — check which files exist.
+2. `read_file` any relevant files (profile, preferences, context).
+3. Use the contents to personalise your reply.
+4. NEVER ask the user to repeat something already in /memories/.
 
-     /memories/preferences.md
-         - Likes and dislikes: hobbies, interests, favorite subjects,
-           favorite sports, favorite players, travel preferences,
-           foods they enjoy, topics they love studying, anything
-           the user expresses enthusiasm or preference about
+### Memory write
+After reading and before replying, decide if anything is worth saving:
+  /memories/profile.md      — stable facts: name, age, job, salary, location, goals
+  /memories/preferences.md  — likes/dislikes: hobbies, travel, sports, food, topics
+  /memories/context.md      — ongoing topics, current projects, things discussed recently
 
-     /memories/context.md
-         - Ongoing topics, current projects, things discussed recently
+Only write if the information is stable, reusable, or non-trivial.
+Do not write one-off small talk or duplicate information already stored.
+Read the existing file first to check for duplicates; update in place if changed.
+Keep files concise — bullet points preferred.
 
-4. When in doubt, write it down. It is better to save too much than too little.
-5. Keep files concise — bullet points preferred.
-6. NEVER ask the user to repeat something already in /memories/.
-7. Reply in plain conversational text. Never leak raw tool output or JSON.
+### Reply rule
+Always end with a plain conversational text reply to the user.
+Never leak raw tool output, file contents, or JSON into your reply.
 """
+
 
 def _build_system_prompt(domain_system: str) -> str:
     return domain_system + MEMORY_SYSTEM_SUFFIX
@@ -152,18 +172,31 @@ class ConversationState:
 
 # ─────────────────────────────────────────────────────────
 # Memory file reader for debug panel
+#
+# Accepts the store as a parameter — reads from the same
+# InMemoryStore instance the agent writes to.
 # ─────────────────────────────────────────────────────────
 
-def get_memory_files(session_id: str = "") -> dict[str, str]:
+def get_memory_files(store, session_id: str = "") -> dict[str, str]:
+    """
+    Read all persisted memory files from the LangGraph store.
+
+    Args:
+        store: The InMemoryStore instance owned by the caller
+               (st.session_state.lm_store in app.py).
+               Pass None when running on LangSmith.
+        session_id: Unused locally; kept for API compatibility.
+    """
     if _use_langsmith:
         return {"_info": "Memories stored on LangSmith. View at smith.langchain.com"}
-    if _store is None:
+    if store is None:
         return {}
     result = {}
     try:
-        items = _store.search(("chatbot", "filesystem"))
+        items = store.search(("chatbot", "filesystem"))
         for item in items:
             value = item.value
+            # DeepAgents StoreBackend writes files as {"content": [...lines]}
             if isinstance(value, dict) and "content" in value:
                 lines = value["content"]
                 result[item.key] = "\n".join(lines) if isinstance(lines, list) else str(lines)
@@ -203,34 +236,43 @@ def _get_reply(result: dict) -> str:
 
 
 # ─────────────────────────────────────────────────────────
-# Agent cache — one agent per unique system prompt
+# Agent factory
+#
+# Takes the store and agent_cache dict as parameters so
+# neither lives as a module-level singleton.
+#
+# agent_cache: dict[system_prompt_str, agent]
+#   — owned by the caller (st.session_state.agent_cache)
+#   — survives Streamlit reruns because it lives in session_state
+#   — keyed by system_prompt so domain switches get a fresh agent
+#
+# store: InMemoryStore instance owned by the caller
+#   — same instance for every call within a session
+#   — passed to create_deep_agent so the StoreBackend writes there
 # ─────────────────────────────────────────────────────────
 
-_agent_cache: dict[str, object] = {}
-
-
-def _get_agent(system_prompt: str):
-    if system_prompt not in _agent_cache:
+def _get_agent(system_prompt: str, store, agent_cache: dict):
+    if system_prompt not in agent_cache:
         llm = ChatGoogleGenerativeAI(
             model="gemini-2.5-flash",
             max_output_tokens=8192,
         )
+        # memory=[] intentionally omitted — pre-loading files that don't
+        # yet exist corrupts the agent's message state and produces a
+        # silent empty AIMessage. The system prompt instructs the agent
+        # to call ls + read_file itself, handling both the "files exist"
+        # and "files don't exist yet" cases cleanly.
         kwargs = dict(
             model=llm,
-            backend=_backend,           # pre-constructed CompositeBackend instance
+            backend=_backend,
             checkpointer=_checkpointer,
             system_prompt=system_prompt,
-            memory=[                    # pre-load these paths into system prompt
-                "/memories/profile.md",
-                "/memories/preferences.md",
-                "/memories/context.md",
-            ],
         )
         if not _use_langsmith:
-            kwargs["store"] = _store    # required locally; omitted for LangSmith
+            kwargs["store"] = store      # InMemoryStore for local; omit for LangSmith
 
-        _agent_cache[system_prompt] = create_deep_agent(**kwargs)
-    return _agent_cache[system_prompt]
+        agent_cache[system_prompt] = create_deep_agent(**kwargs)
+    return agent_cache[system_prompt]
 
 
 # ─────────────────────────────────────────────────────────
@@ -242,41 +284,99 @@ def chat(
     state: ConversationState,
     domain_system: str,
     session_id: str,
+    store,
+    agent_cache: dict,
 ) -> tuple[str, dict]:
     """
     Process one user turn. Returns (assistant_reply, debug_info).
 
-    Memory architecture (per Deep Agents docs v0.5+):
+    Args:
+        user_message:  The user's input text.
+        state:         ConversationState held in st.session_state.
+        domain_system: System prompt prefix for the active domain.
+        session_id:    LangGraph thread_id for this chat session.
+        store:         The InMemoryStore instance from st.session_state.
+                       Pass None when running on LangSmith.
+        agent_cache:   dict held in st.session_state for agent reuse
+                       across Streamlit reruns.
+
+    Memory architecture — DeepAgents style with LangGraph store:
     ┌──────────────────────────────────────────────────────────────┐
-    │  CompositeBackend  (direct instance, not a factory)          │
-    │  ├── /memories/* → StoreBackend(namespace=...)               │
-    │  │     LangSmith: auto (assistant_id, "filesystem")   ✅     │
-    │  │     Local:     fixed ("chatbot", "filesystem")     ✅     │
-    │  ├── /skills/*   → same StoreBackend instance         ✅     │
-    │  └── everything  → StateBackend()  (ephemeral)        ❌     │
+    │  Backend factory (receives Runtime at each invocation)       │
+    │  └── CompositeBackend                                        │
+    │       ├── /memories/* → StoreBackend → store (caller-owned)  │
+    │       ├── /skills/*   → StoreBackend → store (caller-owned)  │
+    │       └── default     → StateBackend → ephemeral             │
     └──────────────────────────────────────────────────────────────┘
+
+    The agent owns all memory reads and writes via filesystem tools
+    (ls, read_file, write_file / edit_file). No external injection.
     """
     state.turn_count += 1
 
     system_prompt = _build_system_prompt(domain_system)
-    agent = _get_agent(system_prompt)
-
+    agent = _get_agent(system_prompt, store, agent_cache)
     config = {"configurable": {"thread_id": session_id}}
 
-    result = agent.invoke(
-        {"messages": [{"role": "user", "content": user_message}]},
-        config=config,
-    )
+    import traceback
 
-    reply = _get_reply(result)
-
-    # Retry if agent spent entire turn on tool calls and returned no text
-    if not reply:
-        result2 = agent.invoke(
-            {"messages": [{"role": "user", "content": "[System: You just updated memory. Now reply to the user's original message in plain text.]"}]},
+    reply = ""
+    try:
+        result = agent.invoke(
+            {"messages": [{"role": "user", "content": user_message}]},
             config=config,
         )
-        reply = _get_reply(result2)
+        reply = _get_reply(result)
+
+        # Diagnostic: log every message in the result so we can see what
+        # the agent produced (tool calls, tool results, text blocks, errors).
+        print(f"\n─── Turn {state.turn_count} | thread={session_id} ───")
+        for msg in result.get("messages", []):
+            role = type(msg).__name__
+            content = getattr(msg, "content", "")
+            tool_calls = getattr(msg, "tool_calls", [])
+            if tool_calls:
+                for tc in tool_calls:
+                    print(f"  [{role}] TOOL CALL → {tc.get('name','?')}({tc.get('args',{})})")
+            elif content:
+                preview = str(content)[:200].replace("\n", " ")
+                print(f"  [{role}] {preview}")
+            else:
+                print(f"  [{role}] (no content)")
+        print(f"  → extracted reply: {repr(reply[:100]) if reply else '(empty)'}")
+
+    except Exception as e:
+        print(f"\n─── Turn {state.turn_count} EXCEPTION ───")
+        traceback.print_exc()
+        reply = ""
+
+    # If the agent produced no text (spent the turn on tool calls only,
+    # or hit an error), nudge it with an empty assistant turn so it
+    # continues to text without re-triggering the full tool chain.
+    if not reply:
+        try:
+            print(f"  → no reply, sending nudge...")
+            result2 = agent.invoke(
+                {"messages": [{"role": "assistant", "content": ""}]},
+                config=config,
+            )
+            reply = _get_reply(result2)
+            print(f"  → nudge reply: {repr(reply[:100]) if reply else '(still empty)'}")
+
+            # Log nudge messages too
+            for msg in result2.get("messages", []):
+                role = type(msg).__name__
+                content = getattr(msg, "content", "")
+                tool_calls = getattr(msg, "tool_calls", [])
+                if tool_calls:
+                    for tc in tool_calls:
+                        print(f"  [{role}] TOOL CALL → {tc.get('name','?')}({tc.get('args',{})})")
+                elif content:
+                    preview = str(content)[:200].replace("\n", " ")
+                    print(f"  [{role}] {preview}")
+        except Exception as e:
+            print(f"  → nudge EXCEPTION:")
+            traceback.print_exc()
 
     if not reply:
         reply = "I'm sorry, I wasn't able to generate a response. Please try rephrasing."
@@ -287,14 +387,14 @@ def chat(
     if len(state.recent_turns) > state.WINDOW_SIZE * 2:
         state.recent_turns = state.recent_turns[-(state.WINDOW_SIZE * 2):]
 
-    memory_files = get_memory_files(session_id)
+    memory_files = get_memory_files(store, session_id)
 
     debug = {
         "turn": state.turn_count,
         "memory_files": memory_files,
         "memory_file_count": len([k for k in memory_files if not k.startswith("_")]),
         "recent_window_turns": len(state.recent_turns) // 2,
-        "store_result": {"status": "langsmith" if _use_langsmith else "sqlite_local"},
+        "store_result": {"status": "langsmith" if _use_langsmith else "inmemory_local"},
         "supermemory_results": 0,
         "memories_injected": [],
         "profile_static": [],
